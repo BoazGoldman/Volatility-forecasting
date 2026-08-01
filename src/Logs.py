@@ -197,9 +197,7 @@ def read_forecast_at(
             return None
 
 
-def keep_latest_n_forecasts(
-    db_path: str, symbol: str, timeframe: str, n: int
-) -> int:
+def keep_latest_n_forecasts(db_path: str, symbol: str, timeframe: str, n: int) -> int:
     """Keep only the `n` most recent rows (by forecast_time) for this series."""
     if n < 1:
         return 0

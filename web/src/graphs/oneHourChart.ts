@@ -5,6 +5,8 @@ import type { SavedForecast } from "./forecastTypes";
 export type HourlyPoint = { open_time: number; close: number | null };
 
 const MS_PER_HOUR = 3_600_000;
+const HORIZON_HOURS = 4;
+const MS_HORIZON = HORIZON_HOURS * MS_PER_HOUR;
 
 export function hourlyPointsFromApi(apiPoints: { open_time: number; close: number }[]): HourlyPoint[] {
   const normalized = [...apiPoints]
@@ -13,7 +15,7 @@ export function hourlyPointsFromApi(apiPoints: { open_time: number; close: numbe
   if (normalized.length === 0) return normalized;
   const last = normalized[normalized.length - 1];
   // Add one synthetic "future" slot so the latest tunnel can project ahead.
-  return [...normalized, { open_time: last.open_time + MS_PER_HOUR, close: null }];
+  return [...normalized, { open_time: last.open_time + MS_HORIZON, close: null }];
 }
 
 export function hourKeyUtc(ms: number): string {
@@ -23,6 +25,16 @@ export function hourKeyUtc(ms: number): string {
   const dd = String(d.getUTCDate()).padStart(2, "0");
   const hh = String(d.getUTCHours()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}T${hh}`;
+}
+
+function tenMinuteKeyUtc(ms: number): string {
+  const d = new Date(ms);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const m10 = String(Math.floor(d.getUTCMinutes() / 10) * 10).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}T${hh}:${m10}`;
 }
 
 export function layoutChart1hCanvas() {
@@ -189,17 +201,17 @@ type BandBox = { x0: number; x1: number; lo: number; hi: number; deltaToLatest: 
 
 function buildBandBoxes(points: HourlyPoint[], forecasts: SavedForecast[]): BandBox[] {
   if (forecasts.length === 0 || points.length < 2) return [];
-  const byHourLatest = new Map<string, SavedForecast>();
+  const byBucketLatest = new Map<string, SavedForecast>();
   const sortedAll = [...forecasts].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   for (const row of sortedAll) {
     const ts = Date.parse(row.timestamp);
     if (!Number.isFinite(ts)) continue;
-    // Asc order + overwrite => keep latest forecast within each hour bucket.
-    byHourLatest.set(hourKeyUtc(ts), row);
+    // Asc order + overwrite => keep latest forecast within each 10m bucket.
+    byBucketLatest.set(tenMinuteKeyUtc(ts), row);
   }
-  const sortedRows = [...byHourLatest.values()]
+  const sortedRows = [...byBucketLatest.values()]
     .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
-    .slice(-24);
+    .slice(-30);
   const boxes: BandBox[] = [];
   const realPoints = points.filter((p) => p.close !== null && Number.isFinite(p.close));
   if (realPoints.length === 0) return [];
@@ -238,13 +250,13 @@ function buildBandBoxes(points: HourlyPoint[], forecasts: SavedForecast[]): Band
       if (!lastReal || !Number.isFinite(lastReal.open_time) || !Number.isFinite(lastReal.close as number)) continue;
       // Place latest forecast on the last real slot (same behavior as before).
       x0 = lastReal.open_time;
-      x1 = x0 + MS_PER_HOUR;
+      x1 = x0 + MS_HORIZON;
       baseClose = lastReal.close as number;
     } else {
       const anchor = anchorAtOrBefore(ts);
       if (!anchor) continue;
       x0 = anchor.open_time;
-      x1 = x0 + MS_PER_HOUR;
+      x1 = x0 + MS_HORIZON;
       baseClose = anchor.close as number;
     }
 
@@ -296,11 +308,11 @@ export function drawOneHourChart(points: HourlyPoint[], forecasts: SavedForecast
   // Always keep one full future empty slot after the latest close.
   const lastCloseX = closes.length > 0 ? closes[closes.length - 1].x : undefined;
   if (lastCloseX !== undefined) {
-    const fullFutureSlotEnd = lastCloseX + MS_PER_HOUR;
+    const fullFutureSlotEnd = lastCloseX + MS_HORIZON;
     xMax = xMax === undefined ? fullFutureSlotEnd : Math.max(xMax, fullFutureSlotEnd);
   }
   if (xMin !== undefined && xMax !== undefined && xMax > xMin) {
-    const padX = Math.max((xMax - xMin) * 0.01, MS_PER_HOUR * 0.03);
+    const padX = Math.max((xMax - xMin) * 0.01, MS_HORIZON * 0.03);
     xMin -= padX;
     xMax += padX;
   }

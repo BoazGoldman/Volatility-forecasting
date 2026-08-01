@@ -1,0 +1,25 @@
+{
+  "symbol": "BTC/USDT",
+  "timeframe": "10m_4h",
+  "updated_at": "2026-04-30T14:10:05.844957+00:00",
+  "forecasts": [
+    {
+      "timestamp": "2026-04-30T14:00:00+00:00",
+      "garch_forecast": 0.007679767067698328
+    },
+    {
+      "timestamp": "2026-04-30T14:10:00+00:00",
+      "garch_forecast": 0.007679767067698328
+    },
+    {
+      "timestamp": "2026-04-30T14:20:00+00:00",
+      "garch_forecast": 0.007679767067698328
+    }
+  ],
+  "source_timeframe": "5m",
+  "horizon_steps": 48,
+  "horizon_minutes": 240,
+  "cadence_seconds": 600,
+  "kept_forecasts": 30,
+  "refit_interval_sec": 28800
+}

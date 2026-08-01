@@ -66,13 +66,16 @@ function formatLocalUpdateTime(ms: number): string {
   }).format(new Date(ms));
 }
 
-function nextDisplayHourWithEarlyFlip(nowMs: number): number {
+function nextDisplayFourHourBoundaryUtc(nowMs: number): number {
   const now = new Date(nowMs);
-  const baseNext = new Date(now);
-  baseNext.setMinutes(0, 0, 0);
-  baseNext.setHours(baseNext.getHours() + 1);
-  if (now.getMinutes() >= 50) baseNext.setHours(baseNext.getHours() + 1);
-  return baseNext.getTime();
+  const utc = new Date(nowMs);
+  const h = utc.getUTCHours();
+  const nextBlock = Math.floor(h / 4) * 4 + 4;
+  utc.setUTCMinutes(0, 0, 0);
+  utc.setUTCHours(nextBlock);
+  // Small early-flip: if we're in the last 10 minutes of the block, show the next one.
+  if (now.getUTCMinutes() >= 50) utc.setUTCHours(utc.getUTCHours() + 4);
+  return utc.getTime();
 }
 
 function nextDisplayDayWithEarlyFlip(nowMs: number): number {
@@ -120,7 +123,7 @@ function updateOneHourKpis(points: HourlyPoint[], forecasts: SavedForecast[]) {
       if (lastUpdated1hEl) {
         const ts = Date.parse(latestForecast.timestamp);
         if (Number.isFinite(ts)) {
-          const untilMs = nextDisplayHourWithEarlyFlip(Date.now());
+          const untilMs = nextDisplayFourHourBoundaryUtc(Date.now());
           lastUpdated1hEl.textContent = formatLocalUpdateTime(ts);
           if (until1hEl) until1hEl.textContent = formatLocalDateTime(untilMs);
         }
@@ -130,20 +133,20 @@ function updateOneHourKpis(points: HourlyPoint[], forecasts: SavedForecast[]) {
 
   if (!inBound1hEl) return;
   const realPoints = points.filter((p) => typeof p.close === "number" && Number.isFinite(p.close));
-  if (realPoints.length < 2 || forecasts.length === 0) return;
+  if (realPoints.length < 6 || forecasts.length === 0) return;
 
   const latestClose = realPoints[realPoints.length - 1].close as number;
-  const prevClose = realPoints[realPoints.length - 2].close as number;
+  const baseClose = realPoints[realPoints.length - 1 - 4].close as number;
   const latestForecast = [...forecasts]
     .filter((r) => Number.isFinite(Date.parse(r.timestamp)) && Number.isFinite(Number(r.garch_forecast)))
     .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
     .at(-1);
-  if (!latestForecast || !Number.isFinite(prevClose) || !Number.isFinite(latestClose) || prevClose <= 0) return;
+  if (!latestForecast || !Number.isFinite(baseClose) || !Number.isFinite(latestClose) || baseClose <= 0) return;
 
   const sigma = Math.max(Number(latestForecast.garch_forecast), 0);
   if (!Number.isFinite(sigma)) return;
-  const lo = prevClose * (1 - sigma);
-  const hi = prevClose * (1 + sigma);
+  const lo = baseClose * (1 - sigma);
+  const hi = baseClose * (1 + sigma);
   const low = Math.min(lo, hi);
   const high = Math.max(lo, hi);
 
@@ -208,9 +211,9 @@ async function loadSavedForecasts(): Promise<SavedForecast[]> {
 }
 
 async function loadSavedForecasts1h(): Promise<SavedForecast[]> {
-  const HOURLY_FORECAST_TIMEFRAME = "5m_1h";
-  const urlFromApi = `${API_BASE}/forecasts?symbol=${encodeURIComponent(BINANCE_PAIR)}&timeframe=${encodeURIComponent(HOURLY_FORECAST_TIMEFRAME)}&newest_first=false&limit=24&include_delta_to_latest=true`;
-  const tryUrls = [urlFromApi, "/forecasts_1h.json"];
+  const FAST_FORECAST_TIMEFRAME = "10m_4h";
+  const urlFromApi = `${API_BASE}/forecasts?symbol=${encodeURIComponent(BINANCE_PAIR)}&timeframe=${encodeURIComponent(FAST_FORECAST_TIMEFRAME)}&newest_first=false&limit=30&include_delta_to_latest=true`;
+  const tryUrls = [urlFromApi, "/forecasts_4h.json"];
   for (const url of tryUrls) {
     try {
       const res = await fetch(url, { cache: "no-store" });
@@ -232,13 +235,13 @@ async function loadSavedForecasts1h(): Promise<SavedForecast[]> {
                   ? Number(r.delta_to_latest)
                   : null,
           }));
-        if (url.endsWith("/forecasts_1h.json") && parsed.length > 0) {
+        if (url.endsWith("/forecasts_4h.json") && parsed.length > 0) {
           const latest = parsed[parsed.length - 1]?.garch_forecast;
           if (Number.isFinite(latest)) {
             return parsed.map((r) => ({ ...r, delta_to_latest: r.garch_forecast - (latest as number) }));
           }
         }
-        return parsed.slice(-24);
+        return parsed.slice(-30);
       }
     } catch {
       // try next
@@ -310,7 +313,7 @@ function setActiveGraph(next: "1h" | "7d") {
   if (graph7dEl) graph7dEl.classList.toggle("is-hidden", !show7d);
 
   if (chartTitleEl) {
-    chartTitleEl.textContent = show1h ? `${BINANCE_PAIR} (1h)` : `${BINANCE_PAIR} (7d)`;
+    chartTitleEl.textContent = show1h ? `${BINANCE_PAIR} (4h forecast)` : `${BINANCE_PAIR} (24h forecast)`;
   }
 
   if (show1h) {
@@ -542,7 +545,7 @@ function msUntilNextFiveMinBoundaryUtc(): number {
   const now = new Date();
   const next = new Date(now);
   const m = now.getUTCMinutes();
-  const nextMinuteBucket = Math.floor(m / 5) * 5 + 5;
+  const nextMinuteBucket = Math.floor(m / 10) * 10 + 10;
   next.setUTCMinutes(nextMinuteBucket, 0, 0);
   return Math.max(1_000, next.getTime() - now.getTime());
 }
@@ -618,7 +621,7 @@ function scheduleOneHourForecastRangeRefreshEveryFiveMinUtc(): void {
   };
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      // Refresh forecast band immediately on resume, then continue 5m cadence.
+      // Refresh forecast band immediately on resume, then continue 10m cadence.
       void refreshOneHourForecastsOnly();
       arm();
     } else {
