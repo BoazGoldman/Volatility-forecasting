@@ -6,23 +6,18 @@ services:
     container_name: volatility-forecast-loop
     restart: unless-stopped
     environment:
-      # Override these on your server as needed.
       SYMBOL: "BTC/USDT"
-      TIMEFRAME: "1h"
-      SLEEP_SECONDS: "3600"
-      TEN_SEC_MODEL_INTERVAL_SEC: "30"
-      TEN_SEC_KEEP_ROWS: "6"
-      DAILY_ERROR_BACKFILL_DAYS: "20"
-      ERROR_LOG_KEEP_ROWS: "25"
-      # Use WAL on Linux servers; if you run on Docker Desktop + Windows bind mounts and see I/O errors, set this to "DELETE".
-      SQLITE_JOURNAL_MODE: "WAL"
+      EXCHANGE: "binance"
+      RETENTION_DAYS: "30"
       DB_PATH: "/app/data/forecasts.db"
-      WEB_FORECAST_JSON: "/app/web/public/forecasts.json"
-      WEB_FORECAST_10S_JSON: "/app/web/public/forecasts_10s.json"
+      WEB_PUBLIC_DIR: "/app/web/public"
+      # WAL suits a Linux server. Switch to DELETE only if this ever runs against a
+      # Windows bind mount, where WAL can raise I/O errors.
+      SQLITE_JOURNAL_MODE: "WAL"
     volumes:
-      # Persist the SQLite DB (use a named volume to avoid Windows bind-mount SQLite issues).
+      # Named volume, so the forecast history survives a rebuild.
       - forecasts-data:/app/data
-      # Export JSONs somewhere your web host can pick up (optional).
+      # JSON exports, readable from the host if you want to publish them with the site.
       - ../web/public:/app/web/public
 
   api:
@@ -34,15 +29,35 @@ services:
     environment:
       DB_PATH: "/app/data/forecasts.db"
       SYMBOL: "BTC/USDT"
-      TIMEFRAME: "1h"
-      API_ALLOW_CORS: "true"
       API_CORS_ORIGINS: "http://localhost:5173,https://bg-crypto-sandbox.web.app,https://bg-crypto-sandbox.firebaseapp.com"
     command: ["uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
-      - "8000:8000"
+      # Loopback only: the tunnel reaches the API over the compose network, so nothing
+      # needs to be exposed to the LAN. This binding is purely for debugging on the box.
+      - "127.0.0.1:8000:8000"
     volumes:
       - forecasts-data:/app/data
+    healthcheck:
+      # Deliberately "/" and not "/health": /health answers 503 when the loop is behind,
+      # which is a stack-level signal, not a reason to call this container unhealthy.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/').read()"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: volatility-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      # Put this in docker/.env (already gitignored). Create the tunnel in the Cloudflare
+      # dashboard and point its public hostname at http://api:8000 -- routing is stored
+      # with the tunnel, so nothing else is configured here.
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?set TUNNEL_TOKEN in docker/.env}"
+    depends_on:
+      - api
 
 volumes:
   forecasts-data:
-

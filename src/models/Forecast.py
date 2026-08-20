@@ -1,22 +1,35 @@
-class Forecast:
-    def __init__(self, series: str, 
-                 forecast_time: str,
-                 target_time: str,
-                 anchor_close: float, sigma: float,
-                 low: float,
-                 high: float,
-                 fit_id: int,
-                 forecast_id: int,
-                 baseline_forecast: float,
-                 ):
+from __future__ import annotations
 
-        self.series = series
-        self.forecast_time = forecast_time
-        self.target_time = target_time
-        self.anchor_close = anchor_close
-        self.sigma = sigma
-        self.low = low
-        self.high = high
-        self.fit_id = fit_id
-        self.forecast_id = forecast_id
-        self.baseline_forecast = baseline_forecast
+from dataclasses import dataclass
+from datetime import datetime
+
+
+@dataclass
+class Forecast:
+    """One volatility forecast: the band, the benchmark it is judged against, and
+    when it becomes scoreable.
+
+    Built complete by ForecastLive at the moment of forecasting, from the same
+    dataframe sigma came from, so anchor_close is the close the model actually used.
+    forecast_id is stamped by the storage layer after insert.
+    """
+
+    symbol: str
+    series: str
+    forecast_time: datetime
+    target_time: datetime
+    anchor_close: float
+    sigma: float
+    low: float
+    high: float
+    baseline_forecast: float
+    fit_id: int | None = None
+    forecast_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.sigma < 0:
+            raise ValueError(f"sigma must be non-negative, got {self.sigma}")
+        if self.low > self.high:
+            raise ValueError(f"low {self.low} is above high {self.high}")
+        if self.target_time <= self.forecast_time:
+            raise ValueError("target_time must be after forecast_time")
