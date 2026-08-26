@@ -37,6 +37,17 @@ Start the API (in another terminal, from repo root):
 .\.venv\Scripts\python -m uvicorn api.app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
+## Tests
+
+Python tests live in `tests/` and run against the pipeline modules in `src/` — no network,
+no exchange calls, temp-file databases only:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest tests/
+```
+
 ## API URLs (used by this repo)
 
 ### Backend (FastAPI)
