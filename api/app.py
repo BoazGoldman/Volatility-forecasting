@@ -1,175 +1,49 @@
 from __future__ import annotations
 
-import contextlib
 import asyncio
 import json
-from datetime import datetime, timezone
 import os
+from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.storage import read_forecasts
-
-import websockets
+from src.Logs import read_forecasts
+from src.payload import forecasts_payload
+from src.series import all_series, by_key, keys
 
 
 def _env_str(name: str, default: str) -> str:
+    # Compose declares variables without values as "", not as absent, so an empty
+    # string has to fall through to the default rather than be taken literally.
     raw = os.getenv(name)
     if raw is None:
         return default
-    val = raw.strip()
-    return val if val else default
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    val = raw.strip().lower()
-    if val in {"1", "true", "yes", "y", "on"}:
-        return True
-    if val in {"0", "false", "no", "n", "off"}:
-        return False
-    return default
+    value = raw.strip()
+    return value if value else default
 
 
 DB_PATH = _env_str("DB_PATH", "data/forecasts.db")
-
-
-def _cors_origins() -> list[str]:
-    """
-    In production, prefer setting `API_CORS_ORIGINS` to a comma-separated allowlist.
-    If unset, we default to common local + Firebase hosting origins.
-    """
-    raw = _env_str(
+SYMBOL = _env_str("SYMBOL", "BTC/USDT")
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in _env_str(
         "API_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,https://bg-crypto-sandbox.web.app,https://bg-crypto-sandbox.firebaseapp.com",
-    )
-    return [o.strip() for o in raw.split(",") if o.strip()]
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "https://bg-crypto-sandbox.web.app,https://bg-crypto-sandbox.firebaseapp.com",
+    ).split(",")
+    if origin.strip()
+]
 
-
-class _BinanceTradeHub:
-    """
-    One upstream Binance trade WebSocket per stream; fan out snapshots to many browser clients.
-    Avoids N parallel Binance connections when multiple tabs/users are connected.
-    """
-
-    def __init__(self, stream: str) -> None:
-        self.stream = stream
-        self.url = f"wss://stream.binance.com:9443/ws/{stream}"
-        self._guard = asyncio.Lock()
-        self._consumers = 0
-        self._task: asyncio.Task[None] | None = None
-        self.latest_trade: dict[str, Any] | None = None
-        self.latest_event_ms: int | None = None
-
-    async def acquire(self) -> None:
-        async with self._guard:
-            self._consumers += 1
-            if self._task is None:
-                self._task = asyncio.create_task(self._upstream_loop(), name=f"binance-hub-{self.stream}")
-
-    async def release(self) -> None:
-        task_to_cancel: asyncio.Task[None] | None = None
-        async with self._guard:
-            self._consumers = max(0, self._consumers - 1)
-            if self._consumers == 0 and self._task is not None:
-                task_to_cancel = self._task
-                self._task = None
-                self.latest_trade = None
-                self.latest_event_ms = None
-        if task_to_cancel is not None:
-            task_to_cancel.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task_to_cancel
-
-    async def _upstream_loop(self) -> None:
-        runner = asyncio.current_task()
-        backoff = 1.0
-        try:
-            while True:
-                async with self._guard:
-                    if self._consumers <= 0:
-                        return
-                try:
-                    async with websockets.connect(
-                        self.url, ping_interval=20, ping_timeout=20
-                    ) as upstream:
-                        backoff = 1.0
-                        while True:
-                            async with self._guard:
-                                if self._consumers <= 0:
-                                    return
-                            raw = await upstream.recv()
-                            try:
-                                data = json.loads(raw)
-                                p_raw = data.get("p")
-                                t_raw = data.get("T")
-                                if p_raw is not None and t_raw is not None:
-                                    event_ms = int(t_raw)
-                                    sym = str(data.get("s", "")).strip().upper()
-                                    if not sym:
-                                        sym = self.stream.split("@", 1)[0].upper()
-                                    payload = {
-                                        "type": "trade",
-                                        "symbol": sym,
-                                        "price": float(p_raw),
-                                        "event_time": datetime.fromtimestamp(
-                                            event_ms / 1000, tz=timezone.utc
-                                        ).isoformat(),
-                                    }
-                                    async with self._guard:
-                                        self.latest_trade = payload
-                                        self.latest_event_ms = event_ms
-                            except Exception:
-                                continue
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    await asyncio.sleep(min(backoff, 30.0))
-                    backoff = min(backoff * 1.8, 30.0)
-        except asyncio.CancelledError:
-            return
-        finally:
-            async with self._guard:
-                if self._task is runner:
-                    self._task = None
-
-    async def snapshot(self) -> dict[str, Any] | None:
-        async with self._guard:
-            if self.latest_trade is None:
-                return None
-            return dict(self.latest_trade)
-
-
-_trade_hubs: dict[str, _BinanceTradeHub] = {}
-_hubs_lock = asyncio.Lock()
-
-
-async def _hub_for_stream(stream: str) -> _BinanceTradeHub:
-    key = stream.lower()
-    async with _hubs_lock:
-        hub = _trade_hubs.get(key)
-        if hub is None:
-            hub = _BinanceTradeHub(key)
-            _trade_hubs[key] = hub
-        return hub
-
-
-app = FastAPI(title="Volatility Forecasting API", version="0.2.0")
-_allow_all = _env_bool("API_CORS_ALLOW_ALL", False)
-_origins = ["*"] if _allow_all else _cors_origins()
-# Browsers forbid cookies/credentials when `Access-Control-Allow-Origin: *`.
-_allow_credentials = False if _origins == ["*"] else True
+app = FastAPI(title="Volatility Forecasting API", version="0.3.0")
+# Read-only and unauthenticated: no credentials, no methods beyond GET.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_origins,
-    allow_credentials=_allow_credentials,
-    allow_methods=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
 
@@ -178,93 +52,141 @@ app.add_middleware(
 def root() -> dict[str, Any]:
     return {
         "name": "Volatility Forecasting API",
-        "ok": True,
-        "endpoints": {
-            "health": "/health",
-            "forecasts": "/forecasts?symbol=BTC/USDT&timeframe=5s_60s&limit=30&newest_first=true",
-            "daily_prices": "/market/daily?symbol=BTCUSDT&days=7",
-            "hourly_prices": "/market/hourly?symbol=BTCUSDT&hours=24",
-            "ws_price": "/ws/price?symbol=btcusdt&interval_ms=1000",
-            "docs": "/docs",
-        },
+        "series": list(keys()),
+        "docs": "/docs",
     }
 
 
 @app.get("/health")
-def health() -> dict[str, Any]:
-    return {"ok": True, "time": datetime.now(timezone.utc).isoformat()}
+def health(response: Response) -> dict[str, Any]:
+    """Liveness plus staleness.
+
+    Reachability alone says nothing useful -- the API can be perfectly healthy while the
+    loop behind it has been dead for hours. Answers 503 when anything is stale so that
+    monitoring reading only the status code still sees it; the body is returned either way.
+    """
+    now = datetime.now(timezone.utc)
+    out: dict[str, Any] = {"ok": True, "time": now.isoformat(), "series": {}}
+
+    for template in all_series():
+        try:
+            df = read_forecasts(
+                db_path=DB_PATH,
+                symbol=SYMBOL,
+                series=template.key,
+                limit=1,
+                newest_first=True,
+            )
+        except Exception as exc:
+            out["ok"] = False
+            out["series"][template.key] = {"error": str(exc)}
+            continue
+
+        if df.empty:
+            out["ok"] = False
+            out["series"][template.key] = {"latest_forecast_time": None}
+            continue
+
+        latest = str(df.iloc[0]["forecast_time"])
+        age = (now - datetime.fromisoformat(latest)).total_seconds()
+        # Two cadences without a new row means the loop is behind, not between ticks.
+        stale = age > 2 * template.cadence_seconds
+        if stale:
+            out["ok"] = False
+        out["series"][template.key] = {
+            "latest_forecast_time": latest,
+            "age_seconds": round(age),
+            "stale": stale,
+        }
+
+    if not out["ok"]:
+        response.status_code = 503
+    return out
 
 
 @app.get("/forecasts")
 def get_forecasts(
-    symbol: str = Query(default="BTC/USDT", description="Forecast series symbol, e.g. BTC/USDT"),
-    timeframe: str = Query(default="5s_60s", description="Forecast timeframe key, e.g. 5s_60s"),
-    limit: int | None = Query(default=120, ge=1, le=2000),
-    newest_first: bool = Query(default=True),
-    include_delta_to_latest: bool = Query(
-        default=False,
-        description="If true, include delta_to_latest (row sigma - latest sigma) for returned rows.",
-    ),
+    series: str = Query(default="10m_4h", description="Forecast series key"),
+    symbol: str | None = Query(default=None, description="Defaults to the configured symbol"),
+    limit: int | None = Query(default=None, ge=1, le=2000),
 ) -> dict[str, Any]:
+    """Recent bands for one series, in the same shape the loop writes to disk.
+
+    Rows always come back oldest-first; the caller does not choose an ordering, because
+    the static fallback file has only one and the two must stay interchangeable.
     """
-    Reads forecast rows from the local SQLite DB and returns the JSON shape the frontend expects.
-    """
+    template = by_key(series)
+    if template is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown series {series!r}; known series: {', '.join(keys())}",
+        )
+
+    resolved_symbol = symbol or SYMBOL
     try:
         df = read_forecasts(
             db_path=DB_PATH,
-            symbol=symbol,
-            timeframe=timeframe,
-            limit=limit,
-            newest_first=newest_first,
+            symbol=resolved_symbol,
+            series=template.key,
+            limit=limit or template.export_rows,
+            newest_first=True,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"DB read failed: {exc}")
 
-    out: list[dict[str, Any]] = []
-    if not df.empty:
-        # `read_forecasts` already returns `timestamp` as ISO string from SQLite.
-        for _, row in df.iterrows():
-            ts = row.get("timestamp")
-            val = row.get("garch_forecast")
-            if ts is None or val is None:
-                continue
-            try:
-                out.append({"timestamp": str(ts), "garch_forecast": float(val)})
-            except Exception:
-                continue
+    return forecasts_payload(df, symbol=resolved_symbol, series=template)
 
-    latest_sigma: float | None = None
-    if include_delta_to_latest and out:
-        latest_row = max(out, key=lambda r: str(r.get("timestamp", "")))
-        latest_raw = latest_row.get("garch_forecast")
-        latest_sigma = float(latest_raw) if latest_raw is not None else None
-        if latest_sigma is not None and latest_sigma == latest_sigma:  # NaN-safe check
-            for row in out:
-                sigma = row.get("garch_forecast")
-                try:
-                    row["delta_to_latest"] = float(sigma) - float(latest_sigma)
-                except Exception:
-                    row["delta_to_latest"] = None
+
+def _binance_klines(*, symbol: str, interval: str, limit: int) -> list[dict[str, Any]]:
+    """Fetch candles and flatten Binance's positional arrays.
+
+    Keeping the translation here means a change to their response layout touches one
+    function instead of the frontend.
+    """
+    query = urlencode({"symbol": symbol.upper(), "interval": interval, "limit": int(limit)})
+    request = Request(
+        f"https://api.binance.com/api/v3/klines?{query}",
+        headers={"User-Agent": "vol-forecast-api/0.3"},
+    )
+    with urlopen(request, timeout=15) as response:
+        raw = json.loads(response.read().decode("utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("unexpected Binance response shape")
+
+    return [
+        {
+            "open_time": datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc).isoformat(),
+            # Binance stamps close_time as open + interval - 1ms. Normalised to the exact
+            # boundary so a candle's close lands on the same instant a forecast anchored
+            # to that close reports -- otherwise the two sit 1ms apart on the chart.
+            "close_time": datetime.fromtimestamp((k[6] + 1) / 1000, tz=timezone.utc).isoformat(),
+            "close": float(k[4]),
+        }
+        for k in raw
+        if isinstance(k, list) and len(k) >= 7
+    ]
+
+
+async def _candles(*, symbol: str, interval: str, limit: int) -> dict[str, Any]:
+    """Shared body for the market routes.
+
+    urlopen blocks, so it runs off the event loop -- otherwise one slow Binance call
+    stalls every other request behind it for up to the full timeout.
+    """
+    try:
+        candles = await asyncio.to_thread(
+            _binance_klines, symbol=symbol, interval=interval, limit=limit
+        )
+    except Exception as exc:
+        # 502, not 500: this server is fine, the upstream is not.
+        raise HTTPException(status_code=502, detail=f"Binance fetch failed: {exc}")
 
     return {
-        "symbol": symbol,
-        "timeframe": timeframe,
+        "symbol": symbol.upper(),
+        "interval": interval,
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "latest_garch_forecast": latest_sigma if include_delta_to_latest else None,
-        "forecasts": out,
+        "candles": candles,
     }
-
-
-def _fetch_binance_klines(*, symbol: str, interval: str, limit: int) -> list[list[Any]]:
-    base = "https://api.binance.com/api/v3/klines"
-    qs = urlencode({"symbol": symbol.upper(), "interval": interval, "limit": int(limit)})
-    req = Request(f"{base}?{qs}", headers={"User-Agent": "vol-forecast-api/0.2"})
-    with urlopen(req, timeout=15) as resp:
-        raw = resp.read().decode("utf-8")
-    data = json.loads(raw)
-    if not isinstance(data, list):
-        raise ValueError("Unexpected Binance response shape")
-    return data
 
 
 @app.get("/market/daily")
@@ -272,37 +194,7 @@ async def get_daily_prices(
     symbol: str = Query(default="BTCUSDT", description="Binance symbol, e.g. BTCUSDT"),
     days: int = Query(default=7, ge=1, le=60),
 ) -> dict[str, Any]:
-    """
-    Returns the last N daily candles (1d) and daily closes.
-    Intended for the "last 7 days" graph.
-    """
-    try:
-        klines = await asyncio.to_thread(_fetch_binance_klines, symbol=symbol, interval="1d", limit=days)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Binance fetch failed: {exc}")
-
-    out: list[dict[str, Any]] = []
-    for k in klines:
-        if not isinstance(k, list) or len(k) < 7:
-            continue
-        open_time_ms = int(k[0])
-        close_price = float(k[4])
-        close_time_ms = int(k[6])
-        out.append(
-            {
-                "open_time": datetime.fromtimestamp(open_time_ms / 1000, tz=timezone.utc).isoformat(),
-                "close_time": datetime.fromtimestamp(close_time_ms / 1000, tz=timezone.utc).isoformat(),
-                "close": close_price,
-            }
-        )
-
-    return {
-        "symbol": symbol.upper(),
-        "interval": "1d",
-        "days": days,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "candles": out,
-    }
+    return await _candles(symbol=symbol, interval="1d", limit=days)
 
 
 @app.get("/market/hourly")
@@ -310,85 +202,4 @@ async def get_hourly_prices(
     symbol: str = Query(default="BTCUSDT", description="Binance symbol, e.g. BTCUSDT"),
     hours: int = Query(default=24, ge=1, le=240),
 ) -> dict[str, Any]:
-    """
-    Returns the last N hourly candles (1h) and hourly closes.
-    Intended for the "last 24 hours" graph.
-    """
-    try:
-        klines = await asyncio.to_thread(_fetch_binance_klines, symbol=symbol, interval="1h", limit=hours)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Binance fetch failed: {exc}")
-
-    out: list[dict[str, Any]] = []
-    for k in klines:
-        if not isinstance(k, list) or len(k) < 7:
-            continue
-        open_time_ms = int(k[0])
-        close_price = float(k[4])
-        close_time_ms = int(k[6])
-        out.append(
-            {
-                "open_time": datetime.fromtimestamp(open_time_ms / 1000, tz=timezone.utc).isoformat(),
-                "close_time": datetime.fromtimestamp(close_time_ms / 1000, tz=timezone.utc).isoformat(),
-                "close": close_price,
-            }
-        )
-
-    return {
-        "symbol": symbol.upper(),
-        "interval": "1h",
-        "hours": hours,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "candles": out,
-    }
-
-
-@app.websocket("/ws/price")
-async def ws_price(
-    ws: WebSocket,
-    symbol: str = Query(default="btcusdt", description="Binance symbol, lowercase (e.g. btcusdt)"),
-    interval_ms: int = Query(default=1000, ge=250, le=10_000),
-) -> None:
-    stream = f"{symbol.lower()}@trade"
-    hub = await _hub_for_stream(stream)
-    await hub.acquire()
-    interval_s = float(interval_ms) / 1000.0
-    loop = asyncio.get_running_loop()
-    next_emit = loop.time() + interval_s
-    try:
-        await ws.accept()
-        await ws.send_json(
-            {"type": "status", "status": "connected", "source": "binance", "stream": stream}
-        )
-        # Send an immediate snapshot (if we already have one) so the UI doesn't wait a full interval.
-        payload0 = await hub.snapshot()
-        if payload0 is not None:
-            out0 = dict(payload0)
-            out0["symbol"] = symbol.upper()
-            out0["server_time"] = datetime.now(timezone.utc).isoformat()
-            await ws.send_json(out0)
-        while True:
-            timeout_s = max(0.0, next_emit - loop.time())
-            await asyncio.sleep(timeout_s)
-
-            now = loop.time()
-            if now >= next_emit:
-                payload = await hub.snapshot()
-                if payload is not None:
-                    out = dict(payload)
-                    out["symbol"] = symbol.upper()
-                    out["server_time"] = datetime.now(timezone.utc).isoformat()
-                    await ws.send_json(out)
-                while next_emit <= now:
-                    next_emit += interval_s
-    except WebSocketDisconnect:
-        return
-    except Exception as exc:
-        try:
-            await ws.send_json({"type": "error", "message": str(exc)})
-        except Exception:
-            pass
-        return
-    finally:
-        await hub.release()
-
+    return await _candles(symbol=symbol, interval="1h", limit=hours)

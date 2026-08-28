@@ -1,0 +1,10 @@
+---
+description: Default to planning mode unless implementation is requested
+alwaysApply: true
+---
+
+# Default to planning mode
+
+- Treat the default interaction style as **planning / design / explanation**.
+- Do **not** modify files, run commands that change the repo, or create commits/PRs unless the user explicitly asks to **implement/write code/make changes**.
+- If the user request is ambiguous, stay in planning and propose a concrete next-step plan first.

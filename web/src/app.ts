@@ -1,18 +1,12 @@
 import type { SavedForecast } from "./graphs/forecastTypes";
 import {
   dailyPointsFromApi,
-  dateKeyUtc,
   drawSevenDayChart,
-  layoutChart7dCanvas,
-  resizeSevenDayChart,
-  splitForecastRows,
   type DailyPoint,
 } from "./graphs/sevenDayChart";
 import {
   drawOneHourChart,
   hourlyPointsFromApi,
-  layoutChart1hCanvas,
-  resizeOneHourChart,
   type HourlyPoint,
 } from "./graphs/oneHourChart";
 
@@ -22,10 +16,13 @@ const API_BASE =
   (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE ??
   "http://127.0.0.1:8000";
 
+const MS_PER_HOUR = 3_600_000;
+
+const SERIES_FAST = "10m_4h";
+const SERIES_DAILY = "1h_24h_at_00utc";
+
 const MARKET_DAILY_URL = `${API_BASE}/market/daily?symbol=${encodeURIComponent(BINANCE_SYMBOL)}&days=7`;
 const MARKET_HOURLY_URL = `${API_BASE}/market/hourly?symbol=${encodeURIComponent(BINANCE_SYMBOL)}&hours=12`;
-/** 7d Binance klines + saved forecasts: schedule reloads at these UTC hours only. */
-const SEVEN_DAY_UTC_RELOAD_HOURS = [0, 12] as const;
 
 const chartTitleEl = document.getElementById("chart-title");
 const rest7dStatusEl = document.getElementById("rest-7d-status");
@@ -44,18 +41,18 @@ const graphSelectEl = document.getElementById("graph-select") as HTMLSelectEleme
 const graph7dEl = document.getElementById("graph-7d");
 const graph1hEl = document.getElementById("graph-1h");
 
-let lastSevenDayDisplay: DailyPoint[] = [];
-let lastOneHourDisplay: HourlyPoint[] = [];
-let lastSavedForecasts7d: SavedForecast[] = [];
-let lastSavedForecasts1h: SavedForecast[] = [];
+let fastPoints: HourlyPoint[] = [];
+let dailyPoints: DailyPoint[] = [];
+let fastRows: SavedForecast[] = [];
+let dailyRows: SavedForecast[] = [];
+let fastLoaded = false;
+let dailyLoaded = false;
 let activeGraph: "1h" | "7d" = "1h";
-let sevenDayHasLoaded = false;
-let oneHourHasLoaded = false;
-let oneHourLoadInFlight: Promise<void> | null = null;
-let oneHourForecastRefreshInFlight: Promise<void> | null = null;
-let sevenDayLoadInFlight: Promise<void> | null = null;
 
-function formatLocalUpdateTime(ms: number): string {
+// ---------------------------------------------------------------- small utilities
+
+function formatLocal(ms: number): string {
+  if (!Number.isFinite(ms)) return "—";
   return new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "2-digit",
@@ -66,599 +63,306 @@ function formatLocalUpdateTime(ms: number): string {
   }).format(new Date(ms));
 }
 
-function nextDisplayHourWithEarlyFlip(nowMs: number): number {
-  const now = new Date(nowMs);
-  const baseNext = new Date(now);
-  baseNext.setMinutes(0, 0, 0);
-  baseNext.setHours(baseNext.getHours() + 1);
-  if (now.getMinutes() >= 50) baseNext.setHours(baseNext.getHours() + 1);
-  return baseNext.getTime();
+function paint(el: HTMLElement | null, text: string, tone: "buy" | "sell" | "neutral") {
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove("buy", "sell", "neutral");
+  el.classList.add(tone);
 }
 
-function nextDisplayDayWithEarlyFlip(nowMs: number): number {
-  const now = new Date(nowMs);
-  const nextMidnight = new Date(now);
-  nextMidnight.setHours(24, 0, 0, 0);
-  if (now.getHours() >= 22) nextMidnight.setDate(nextMidnight.getDate() + 1);
-  return nextMidnight.getTime();
+/** Overlapping calls share one in-flight promise instead of stacking fetches. */
+function singleFlight(fn: () => Promise<void>): () => Promise<void> {
+  let inFlight: Promise<void> | null = null;
+  return () => {
+    if (inFlight) return inFlight;
+    inFlight = fn().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
 }
 
-function formatLocalDateTime(ms: number): string {
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZoneName: "short",
-  }).format(new Date(ms));
-}
+/**
+ * Re-run `job` at `offsetMs` past every wall-clock multiple of `intervalMs`, pausing
+ * while the tab is hidden and catching up on return. The epoch begins on a UTC midnight,
+ * so multiples of 10 minutes land on :00/:10 and multiples of 12 hours on 00:00/12:00.
+ *
+ * The offset matters: the loop stamps a forecast on the boundary but only finishes
+ * writing it a few seconds later. Polling exactly on the boundary therefore always
+ * fetches the previous one and shows it for the whole cycle.
+ */
+function scheduleAligned(intervalMs: number, job: () => void, offsetMs = 0): void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
 
-function updateOneHourKpis(points: HourlyPoint[], forecasts: SavedForecast[]) {
-  if (vol1hSigmaEl) vol1hSigmaEl.textContent = "—";
-  if (lastUpdated1hEl) lastUpdated1hEl.textContent = "—";
-  if (until1hEl) until1hEl.textContent = "—";
-  if (inBound1hEl) {
-    inBound1hEl.textContent = "—";
-    inBound1hEl.classList.remove("buy", "sell", "neutral");
-    inBound1hEl.classList.add("neutral");
-  }
-  if (forecastSuccessRate1hEl) {
-    forecastSuccessRate1hEl.textContent = "—";
-    forecastSuccessRate1hEl.classList.remove("buy", "sell", "neutral");
-    forecastSuccessRate1hEl.classList.add("neutral");
-  }
+  const disarm = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const arm = () => {
+    disarm();
+    if (document.visibilityState !== "visible") return;
+    timer = setTimeout(
+      () => {
+        timer = null;
+        job();
+        arm();
+      },
+      Math.max(1_000, (() => {
+        const since = Date.now() % intervalMs;
+        return since < offsetMs ? offsetMs - since : intervalMs - since + offsetMs;
+      })()),
+    );
+  };
 
-  if (forecasts.length > 0 && vol1hSigmaEl) {
-    const latestForecast = [...forecasts]
-      .filter((r) => Number.isFinite(Date.parse(r.timestamp)) && Number.isFinite(Number(r.garch_forecast)))
-      .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
-      .at(-1);
-    if (latestForecast) {
-      const s = Math.max(Number(latestForecast.garch_forecast), 0);
-      if (Number.isFinite(s)) vol1hSigmaEl.textContent = `${(s * 100).toFixed(4)}%`;
-      if (lastUpdated1hEl) {
-        const ts = Date.parse(latestForecast.timestamp);
-        if (Number.isFinite(ts)) {
-          const untilMs = nextDisplayHourWithEarlyFlip(Date.now());
-          lastUpdated1hEl.textContent = formatLocalUpdateTime(ts);
-          if (until1hEl) until1hEl.textContent = formatLocalDateTime(untilMs);
-        }
-      }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") {
+      disarm();
+      return;
     }
-  }
-
-  if (!inBound1hEl) return;
-  const realPoints = points.filter((p) => typeof p.close === "number" && Number.isFinite(p.close));
-  if (realPoints.length < 2 || forecasts.length === 0) return;
-
-  const latestClose = realPoints[realPoints.length - 1].close as number;
-  const prevClose = realPoints[realPoints.length - 2].close as number;
-  const latestForecast = [...forecasts]
-    .filter((r) => Number.isFinite(Date.parse(r.timestamp)) && Number.isFinite(Number(r.garch_forecast)))
-    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
-    .at(-1);
-  if (!latestForecast || !Number.isFinite(prevClose) || !Number.isFinite(latestClose) || prevClose <= 0) return;
-
-  const sigma = Math.max(Number(latestForecast.garch_forecast), 0);
-  if (!Number.isFinite(sigma)) return;
-  const lo = prevClose * (1 - sigma);
-  const hi = prevClose * (1 + sigma);
-  const low = Math.min(lo, hi);
-  const high = Math.max(lo, hi);
-
-  inBound1hEl.classList.remove("buy", "sell", "neutral");
-  if (latestClose >= low && latestClose <= high) {
-    inBound1hEl.textContent = "In bound";
-    inBound1hEl.classList.add("buy");
-  } else {
-    inBound1hEl.textContent = "Out of bound";
-    inBound1hEl.classList.add("sell");
-  }
-
-  if (!forecastSuccessRate1hEl) return;
-  const forecastRows = forecasts
-    .map((f) => ({ t: Date.parse(f.timestamp), sigma: Math.max(Number(f.garch_forecast), 0) }))
-    .filter((f) => Number.isFinite(f.t) && Number.isFinite(f.sigma))
-    .sort((a, b) => a.t - b.t);
-  if (forecastRows.length === 0) return;
-
-  let j = 0;
-  let total = 0;
-  let inside = 0;
-  for (let i = 1; i < realPoints.length; i += 1) {
-    const t = realPoints[i].open_time;
-    const prev = realPoints[i - 1].close as number;
-    const curr = realPoints[i].close as number;
-    if (!Number.isFinite(t) || !Number.isFinite(prev) || !Number.isFinite(curr) || prev <= 0) continue;
-    while (j + 1 < forecastRows.length && forecastRows[j + 1].t <= t) j += 1;
-    if (forecastRows[j].t > t) continue;
-    const s = forecastRows[j].sigma;
-    const low = prev * (1 - s);
-    const high = prev * (1 + s);
-    total += 1;
-    if (curr >= Math.min(low, high) && curr <= Math.max(low, high)) inside += 1;
-  }
-  if (total === 0) return;
-  const rate = (inside / total) * 100;
-  forecastSuccessRate1hEl.textContent = `${rate.toFixed(1)}% (${inside}/${total})`;
-  forecastSuccessRate1hEl.classList.remove("neutral");
-  forecastSuccessRate1hEl.classList.add(rate >= 50 ? "buy" : "sell");
+    job();
+    arm();
+  });
+  arm();
 }
 
-async function loadSavedForecasts(): Promise<SavedForecast[]> {
-  const DAILY_FORECAST_TIMEFRAME = "1h_24h_at_00utc";
-  const urlFromApi = `${API_BASE}/forecasts?symbol=${encodeURIComponent(BINANCE_PAIR)}&timeframe=${encodeURIComponent(DAILY_FORECAST_TIMEFRAME)}&newest_first=false&limit=120`;
-  const tryUrls = [urlFromApi, "/forecasts_24h.json"];
-  for (const url of tryUrls) {
+/**
+ * Candles keyed by when they closed, not when they opened -- a candle's close price
+ * belongs at the instant it was set. Still-forming candles are dropped, so the line ends
+ * on the same settled price the forecast anchored to.
+ */
+async function fetchCandles(url: string): Promise<{ time: number; close: number }[]> {
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const payload = (await res.json()) as {
+    candles?: Array<{ close_time: string; close: number }>;
+  };
+  const now = Date.now();
+  return (payload.candles ?? [])
+    .map((c) => ({ time: Date.parse(c.close_time), close: Number(c.close) }))
+    .filter((p) => Number.isFinite(p.time) && Number.isFinite(p.close) && p.time <= now)
+    .sort((a, b) => a.time - b.time);
+}
+
+/**
+ * The API response and the exported JSON file are identical in shape, so this is one
+ * parser over two URLs. The file is a straight fallback when the API is unreachable.
+ */
+async function loadForecasts(series: string, fallbackFile: string): Promise<SavedForecast[]> {
+  const sources = [`${API_BASE}/forecasts?series=${encodeURIComponent(series)}`, fallbackFile];
+  for (const url of sources) {
     try {
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) continue;
       const payload = (await res.json()) as { forecasts?: SavedForecast[] };
-      if (Array.isArray(payload.forecasts)) {
-        return payload.forecasts
-          .filter((r) => r && typeof r.timestamp === "string" && Number.isFinite(Number(r.garch_forecast)))
-          .map((r) => ({ timestamp: r.timestamp, garch_forecast: Number(r.garch_forecast) }));
-      }
+      if (!Array.isArray(payload.forecasts)) continue;
+      const rows = payload.forecasts
+        .filter(
+          (r) =>
+            r &&
+            Number.isFinite(Date.parse(r.forecast_time)) &&
+            Number.isFinite(Date.parse(r.target_time)) &&
+            Number.isFinite(Number(r.low)) &&
+            Number.isFinite(Number(r.high)),
+        )
+        .sort((a, b) => Date.parse(a.forecast_time) - Date.parse(b.forecast_time));
+      if (rows.length > 0) return rows;
     } catch {
-      // try next
+      // fall through to the next source
     }
   }
   return [];
 }
 
-async function loadSavedForecasts1h(): Promise<SavedForecast[]> {
-  const HOURLY_FORECAST_TIMEFRAME = "5m_1h";
-  const urlFromApi = `${API_BASE}/forecasts?symbol=${encodeURIComponent(BINANCE_PAIR)}&timeframe=${encodeURIComponent(HOURLY_FORECAST_TIMEFRAME)}&newest_first=false&limit=24&include_delta_to_latest=true`;
-  const tryUrls = [urlFromApi, "/forecasts_1h.json"];
-  for (const url of tryUrls) {
-    try {
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) continue;
-      const payload = (await res.json()) as {
-        latest_garch_forecast?: number | null;
-        forecasts?: Array<{ timestamp?: string; garch_forecast?: number; delta_to_latest?: number | null }>;
-      };
-      if (Array.isArray(payload.forecasts)) {
-        const parsed = payload.forecasts
-          .filter((r) => r && typeof r.timestamp === "string" && Number.isFinite(Number(r.garch_forecast)))
-          .map((r) => ({
-            timestamp: String(r.timestamp),
-            garch_forecast: Number(r.garch_forecast),
-            delta_to_latest:
-              r.delta_to_latest === null || r.delta_to_latest === undefined
-                ? null
-                : Number.isFinite(Number(r.delta_to_latest))
-                  ? Number(r.delta_to_latest)
-                  : null,
-          }));
-        if (url.endsWith("/forecasts_1h.json") && parsed.length > 0) {
-          const latest = parsed[parsed.length - 1]?.garch_forecast;
-          if (Number.isFinite(latest)) {
-            return parsed.map((r) => ({ ...r, delta_to_latest: r.garch_forecast - (latest as number) }));
-          }
-        }
-        return parsed.slice(-24);
-      }
-    } catch {
-      // try next
-    }
+// ------------------------------------------------------------------ scoring bands
+
+type Points = { time: number; close: number | null }[];
+type Verdict = { inside: boolean; outsideFrac: number; side: "inside" | "above" | "below" };
+
+/** Last settled close at or before `ms`. Points are already keyed by close time. */
+function settledCloseAt(points: Points, ms: number): number | null {
+  let best: number | null = null;
+  for (const p of points) {
+    if (typeof p.close !== "number" || !Number.isFinite(p.close)) continue;
+    if (p.time <= ms) best = p.close;
   }
-  return [];
+  return best;
 }
 
-function updateForecastSuccessRate(points: DailyPoint[], forecasts: SavedForecast[]) {
-  if (!forecastSuccessRateEl) return;
-  forecastSuccessRateEl.textContent = "—";
-  forecastSuccessRateEl.classList.remove("buy", "sell", "neutral");
-  forecastSuccessRateEl.classList.add("neutral");
+/** Score one forecast against what the price did, or null if it has not resolved yet. */
+function verdictFor(row: SavedForecast, points: Points): Verdict | null {
+  const target = Date.parse(row.target_time);
+  if (!Number.isFinite(target) || target > Date.now()) return null;
+  const actual = settledCloseAt(points, target);
+  if (actual === null) return null;
 
-  const midnightRows = forecasts.filter((f) => {
-    const t = new Date(f.timestamp);
-    return (
-      Number.isFinite(t.getTime()) &&
-      t.getUTCHours() === 0 &&
-      t.getUTCMinutes() === 0 &&
-      t.getUTCSeconds() === 0
-    );
-  });
-  if (midnightRows.length === 0 || points.length < 2) return;
+  const low = Math.min(row.low, row.high);
+  const high = Math.max(row.low, row.high);
+  if (actual >= low && actual <= high) return { inside: true, outsideFrac: 0, side: "inside" };
 
+  const anchor = row.anchor_close || 1;
+  return actual > high
+    ? { inside: false, outsideFrac: (actual - high) / anchor, side: "above" }
+    : { inside: false, outsideFrac: (low - actual) / anchor, side: "below" };
+}
+
+/** Coverage across every forecast whose target has passed. */
+function renderCoverage(el: HTMLElement | null, rows: SavedForecast[], points: Points) {
   let total = 0;
   let inside = 0;
-
-  for (const row of midnightRows) {
-    const ts = Date.parse(row.timestamp);
-    if (!Number.isFinite(ts)) continue;
-    const idx = points.findIndex((p) => p.close !== null && dateKeyUtc(p.open_time) === dateKeyUtc(ts));
-    if (idx <= 0) continue;
-
-    const baseClose = points[idx - 1].close;
-    const actualClose = points[idx].close;
-    const sigma = Math.max(Number(row.garch_forecast), 0);
-    if (
-      typeof baseClose !== "number" ||
-      typeof actualClose !== "number" ||
-      !Number.isFinite(baseClose) ||
-      !Number.isFinite(actualClose) ||
-      !Number.isFinite(sigma) ||
-      baseClose <= 0
-    ) {
-      continue;
-    }
-
-    const lo = baseClose * (1 - sigma);
-    const hi = baseClose * (1 + sigma);
-    const low = Math.min(lo, hi);
-    const high = Math.max(lo, hi);
+  for (const row of rows) {
+    const v = verdictFor(row, points);
+    if (!v) continue;
     total += 1;
-    if (actualClose >= low && actualClose <= high) inside += 1;
+    if (v.inside) inside += 1;
+  }
+  if (total === 0) {
+    paint(el, "no resolved forecasts yet", "neutral");
+    return;
+  }
+  const rate = (inside / total) * 100;
+  // A one-sigma band should hold about 68% of the time. Well above that is not a better
+  // model, it is an overstated sigma, so both directions are flagged the same way.
+  const calibrated = rate >= 55 && rate <= 80;
+  paint(el, `${rate.toFixed(1)}% (${inside}/${total}) · target ~68%`, calibrated ? "buy" : "sell");
+}
+
+function renderLatest(
+  rows: SavedForecast[],
+  points: Points,
+  els: { sigma: HTMLElement | null; result: HTMLElement | null; updated: HTMLElement | null; until: HTMLElement | null },
+) {
+  const latest = rows.length > 0 ? rows[rows.length - 1] : null;
+  if (!latest) {
+    if (els.sigma) els.sigma.textContent = "—";
+    if (els.updated) els.updated.textContent = "—";
+    if (els.until) els.until.textContent = "—";
+    paint(els.result, "—", "neutral");
+    return;
   }
 
-  if (total === 0) return;
-  const rate = (inside / total) * 100;
-  forecastSuccessRateEl.textContent = `${rate.toFixed(1)}% (${inside}/${total})`;
-  forecastSuccessRateEl.classList.remove("neutral");
-  forecastSuccessRateEl.classList.add(rate >= 50 ? "buy" : "sell");
+  if (els.sigma) els.sigma.textContent = `${(latest.sigma * 100).toFixed(3)}%`;
+  if (els.updated) els.updated.textContent = formatLocal(Date.parse(latest.forecast_time));
+  // Taken from the forecast itself rather than the clock, so a stale forecast shows a
+  // validity window that has already expired instead of a fresh-looking one.
+  if (els.until) els.until.textContent = formatLocal(Date.parse(latest.target_time));
+
+  const resolved = [...rows].reverse().find((r) => verdictFor(r, points) !== null);
+  const v = resolved ? verdictFor(resolved, points) : null;
+  if (!v) {
+    paint(els.result, "pending", "neutral");
+    return;
+  }
+  paint(
+    els.result,
+    v.inside ? "Inside band" : `${(v.outsideFrac * 100).toFixed(3)}% ${v.side}`,
+    v.inside ? "buy" : "sell",
+  );
 }
+
+// ------------------------------------------------------------------------- panes
+
+function renderFast() {
+  drawOneHourChart(fastPoints, fastRows);
+  renderLatest(fastRows, fastPoints, {
+    sigma: vol1hSigmaEl,
+    result: inBound1hEl,
+    updated: lastUpdated1hEl,
+    until: until1hEl,
+  });
+  renderCoverage(forecastSuccessRate1hEl, fastRows, fastPoints);
+}
+
+function renderDaily() {
+  drawSevenDayChart(dailyPoints, dailyRows);
+  renderLatest(dailyRows, dailyPoints, {
+    sigma: vol24hSigmaEl,
+    result: ydayBandEl,
+    updated: lastUpdated7dEl,
+    until: until7dEl,
+  });
+  renderCoverage(forecastSuccessRateEl, dailyRows, dailyPoints);
+}
+
+const loadFast = singleFlight(async () => {
+  if (document.visibilityState !== "visible") return;
+  paint(rest1hStatusEl, "Loading…", "neutral");
+  try {
+    fastPoints = hourlyPointsFromApi(await fetchCandles(MARKET_HOURLY_URL));
+    fastRows = await loadForecasts(SERIES_FAST, "/forecasts_4h.json");
+    fastLoaded = true;
+    renderFast();
+    paint(rest1hStatusEl, "", "neutral");
+  } catch (e) {
+    fastLoaded = false;
+    fastPoints = [];
+    renderFast();
+    paint(rest1hStatusEl, "Failed — hourly data unavailable", "sell");
+    console.error("4h pane", e);
+  }
+});
+
+const loadDaily = singleFlight(async () => {
+  if (document.visibilityState !== "visible") return;
+  paint(rest7dStatusEl, "Loading…", "neutral");
+  try {
+    dailyPoints = dailyPointsFromApi(await fetchCandles(MARKET_DAILY_URL));
+    dailyRows = await loadForecasts(SERIES_DAILY, "/forecasts_24h.json");
+    dailyLoaded = true;
+    renderDaily();
+    paint(rest7dStatusEl, "", "neutral");
+  } catch (e) {
+    dailyLoaded = false;
+    dailyPoints = [];
+    renderDaily();
+    paint(rest7dStatusEl, "Failed — daily data unavailable", "sell");
+    console.error("7d pane", e);
+  }
+});
 
 function setActiveGraph(next: "1h" | "7d") {
   activeGraph = next;
-  const show1h = next === "1h";
-  const show7d = next === "7d";
-  if (graph1hEl) graph1hEl.classList.toggle("is-hidden", !show1h);
-  if (graph7dEl) graph7dEl.classList.toggle("is-hidden", !show7d);
-
+  const showFast = next === "1h";
+  if (graph1hEl) graph1hEl.classList.toggle("is-hidden", !showFast);
+  if (graph7dEl) graph7dEl.classList.toggle("is-hidden", showFast);
   if (chartTitleEl) {
-    chartTitleEl.textContent = show1h ? `${BINANCE_PAIR} (1h)` : `${BINANCE_PAIR} (7d)`;
+    chartTitleEl.textContent = `${BINANCE_PAIR} (${showFast ? "4h" : "24h"} forecast)`;
   }
 
-  if (show1h) {
-    requestAnimationFrame(() => {
-      if (!oneHourHasLoaded) {
-        void loadOneHourPrices();
-      } else {
-        layoutChart1hCanvas();
-        resizeOneHourChart();
-        drawOneHourChart(lastOneHourDisplay, lastSavedForecasts1h);
-      }
-    });
-  } else {
-    requestAnimationFrame(() => {
-      if (!sevenDayHasLoaded) {
-        void loadSevenDayPrices();
-      } else {
-        layoutChart7dCanvas();
-        resizeSevenDayChart();
-        drawSevenDayChart(lastSevenDayDisplay, lastSavedForecasts7d);
-      }
-    });
-  }
-}
-
-async function loadOneHourPrices() {
-  if (oneHourLoadInFlight) return oneHourLoadInFlight;
-  oneHourLoadInFlight = (async () => {
-  if (!rest1hStatusEl) return;
-  if (document.visibilityState !== "visible") return;
-  rest1hStatusEl.textContent = "Loading...";
-  rest1hStatusEl.classList.remove("buy", "sell", "neutral");
-  rest1hStatusEl.classList.add("neutral");
-
-  try {
-    const res = await fetch(MARKET_HOURLY_URL, { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const payload = (await res.json()) as {
-      candles?: Array<{ open_time: string; close: number }>;
-    };
-    const apiPts = (payload.candles ?? [])
-      .map((c) => ({ open_time: Date.parse(c.open_time), close: Number(c.close) }))
-      .filter((p) => Number.isFinite(p.open_time) && Number.isFinite(p.close))
-      .sort((a, b) => a.open_time - b.open_time);
-    lastOneHourDisplay = hourlyPointsFromApi(apiPts);
-    lastSavedForecasts1h = await loadSavedForecasts1h();
-    layoutChart1hCanvas();
-    resizeOneHourChart();
-    drawOneHourChart(lastOneHourDisplay, lastSavedForecasts1h);
-    updateOneHourKpis(lastOneHourDisplay, lastSavedForecasts1h);
-    oneHourHasLoaded = true;
-    rest1hStatusEl.textContent = "";
-  } catch (e) {
-    oneHourHasLoaded = false;
-    lastOneHourDisplay = [];
-    layoutChart1hCanvas();
-    drawOneHourChart([], lastSavedForecasts1h);
-    updateOneHourKpis([], []);
-    rest1hStatusEl.textContent = "Failed — hourly REST unavailable";
-    console.error("1h fetch", e);
-  }
-  })().finally(() => {
-    oneHourLoadInFlight = null;
-  });
-  return oneHourLoadInFlight;
-}
-
-async function refreshOneHourForecastsOnly() {
-  if (oneHourForecastRefreshInFlight) return oneHourForecastRefreshInFlight;
-  oneHourForecastRefreshInFlight = (async () => {
-    if (document.visibilityState !== "visible") return;
-    if (!oneHourHasLoaded || lastOneHourDisplay.length === 0) return;
-    try {
-      lastSavedForecasts1h = await loadSavedForecasts1h();
-      layoutChart1hCanvas();
-      resizeOneHourChart();
-      drawOneHourChart(lastOneHourDisplay, lastSavedForecasts1h);
-      updateOneHourKpis(lastOneHourDisplay, lastSavedForecasts1h);
-      if (rest1hStatusEl) rest1hStatusEl.textContent = "";
-    } catch (e) {
-      console.error("1h forecast refresh", e);
-    }
-  })().finally(() => {
-    oneHourForecastRefreshInFlight = null;
-  });
-  return oneHourForecastRefreshInFlight;
-}
-
-async function loadSevenDayPrices() {
-  if (sevenDayLoadInFlight) return sevenDayLoadInFlight;
-  sevenDayLoadInFlight = (async () => {
-  if (!rest7dStatusEl) return;
-  if (document.visibilityState !== "visible") return;
-  rest7dStatusEl.textContent = "Loading...";
-  rest7dStatusEl.classList.remove("buy", "sell", "neutral");
-  rest7dStatusEl.classList.add("neutral");
-
-  try {
-    const res = await fetch(MARKET_DAILY_URL, { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const payload = (await res.json()) as {
-      candles?: Array<{ open_time: string; close: number }>;
-    };
-    const apiPts = (payload.candles ?? [])
-      .map((c) => ({
-        open_time: Date.parse(c.open_time),
-        close: Number(c.close),
-      }))
-      .filter((p) => Number.isFinite(p.open_time) && Number.isFinite(p.close))
-      .sort((a, b) => a.open_time - b.open_time);
-    const displayPts = dailyPointsFromApi(apiPts);
-    lastSavedForecasts7d = await loadSavedForecasts();
-    lastSevenDayDisplay = displayPts;
-    layoutChart7dCanvas();
-    resizeSevenDayChart();
-    drawSevenDayChart(lastSevenDayDisplay, lastSavedForecasts7d);
-    sevenDayHasLoaded = true;
-
-    updateForecastSuccessRate(lastSevenDayDisplay, lastSavedForecasts7d);
-
-    // 24h σ (latest forecast row) + yesterday in-band/out-of-band check (most recent midnight forecast).
-    const { latest, historicalMidnights } = splitForecastRows(lastSavedForecasts7d);
-    if (vol24hSigmaEl) {
-      if (latest && Number.isFinite(latest.garch_forecast) && latest.garch_forecast >= 0) {
-        vol24hSigmaEl.textContent = `${(latest.garch_forecast * 100).toFixed(4)}%`;
-      } else {
-        vol24hSigmaEl.textContent = "—";
-      }
-    }
-    if (lastUpdated7dEl) {
-      const ts = latest ? Date.parse(latest.timestamp) : NaN;
-      if (Number.isFinite(ts)) {
-        const untilMs = nextDisplayDayWithEarlyFlip(Date.now());
-        lastUpdated7dEl.textContent = formatLocalUpdateTime(ts);
-        if (until7dEl) until7dEl.textContent = formatLocalDateTime(untilMs);
-      } else {
-        lastUpdated7dEl.textContent = "—";
-        if (until7dEl) until7dEl.textContent = "—";
-      }
-    }
-
-    if (ydayBandEl) {
-      ydayBandEl.classList.remove("buy", "sell", "neutral");
-      ydayBandEl.classList.add("neutral");
-      ydayBandEl.textContent = "—";
-
-      const lastMidnight = historicalMidnights.length > 0 ? historicalMidnights[historicalMidnights.length - 1] : null;
-      if (lastMidnight && lastSevenDayDisplay.length > 1) {
-        const ts = Date.parse(lastMidnight.timestamp);
-        const k = Number.isFinite(ts) ? dateKeyUtc(ts) : null;
-        const idx = k
-          ? lastSevenDayDisplay.findIndex((p) => p.close !== null && dateKeyUtc(p.open_time) === k)
-          : -1;
-        if (idx > 0) {
-          const baseClose = lastSevenDayDisplay[idx - 1].close;
-          const actualClose = lastSevenDayDisplay[idx].close;
-          const sigma = Math.max(Number(lastMidnight.garch_forecast), 0);
-          if (typeof baseClose === "number" && typeof actualClose === "number" && Number.isFinite(baseClose) && Number.isFinite(actualClose)) {
-            const lo = baseClose * (1 - sigma);
-            const hi = baseClose * (1 + sigma);
-            const low = Math.min(lo, hi);
-            const high = Math.max(lo, hi);
-            if (actualClose >= low && actualClose <= high) {
-              ydayBandEl.textContent = "Inside band";
-              ydayBandEl.classList.remove("neutral");
-              ydayBandEl.classList.add("buy");
-            } else if (actualClose > high) {
-              const outsideFrac = (actualClose - high) / baseClose;
-              ydayBandEl.textContent = `${(outsideFrac * 100).toFixed(3)}% above`;
-              ydayBandEl.classList.remove("neutral");
-              ydayBandEl.classList.add("sell");
-            } else if (actualClose < low) {
-              const outsideFrac = (low - actualClose) / baseClose;
-              ydayBandEl.textContent = `${(outsideFrac * 100).toFixed(3)}% below`;
-              ydayBandEl.classList.remove("neutral");
-              ydayBandEl.classList.add("sell");
-            }
-          }
-        }
-      }
-    }
-
-    rest7dStatusEl.textContent = ``;
-  } catch (e) {
-    sevenDayHasLoaded = false;
-    lastSevenDayDisplay = [];
-    layoutChart7dCanvas();
-    drawSevenDayChart([], lastSavedForecasts7d);
-    rest7dStatusEl.textContent = "Failed — market daily REST unavailable";
-    if (vol24hSigmaEl) vol24hSigmaEl.textContent = "—";
-    if (ydayBandEl) ydayBandEl.textContent = "—";
-    if (lastUpdated7dEl) lastUpdated7dEl.textContent = "—";
-    if (forecastSuccessRateEl) {
-      forecastSuccessRateEl.textContent = "—";
-      forecastSuccessRateEl.classList.remove("buy", "sell");
-      forecastSuccessRateEl.classList.add("neutral");
-    }
-    console.error("7d fetch", e);
-  }
-  })().finally(() => {
-    sevenDayLoadInFlight = null;
-  });
-  return sevenDayLoadInFlight;
-}
-
-function msUntilNextSevenDayReloadUtc(): number {
-  const d = new Date();
-  const elapsedInDayMs =
-    (((d.getUTCHours() * 60 + d.getUTCMinutes()) * 60 + d.getUTCSeconds()) * 1000 +
-      d.getUTCMilliseconds());
-  const hourMs = 60 * 60 * 1000;
-  for (const h of SEVEN_DAY_UTC_RELOAD_HOURS) {
-    const slotStartMs = h * hourMs;
-    if (slotStartMs > elapsedInDayMs) {
-      return slotStartMs - elapsedInDayMs;
-    }
-  }
-  return 24 * hourMs - elapsedInDayMs;
-}
-
-function msUntilNextHourBoundaryUtc(): number {
-  const now = new Date();
-  const next = new Date(now);
-  next.setUTCHours(now.getUTCHours() + 1, 0, 0, 0);
-  return Math.max(1_000, next.getTime() - now.getTime());
-}
-
-function msUntilNextFiveMinBoundaryUtc(): number {
-  const now = new Date();
-  const next = new Date(now);
-  const m = now.getUTCMinutes();
-  const nextMinuteBucket = Math.floor(m / 5) * 5 + 5;
-  next.setUTCMinutes(nextMinuteBucket, 0, 0);
-  return Math.max(1_000, next.getTime() - now.getTime());
-}
-
-function scheduleSevenDayReloadsTwiceDailyUtc(): void {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const disarm = () => {
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-  };
-  const arm = () => {
-    disarm();
-    if (document.visibilityState !== "visible") return;
-    if (activeGraph !== "7d") return;
-    timer = setTimeout(() => {
-      timer = null;
-      void loadSevenDayPrices();
-      arm();
-    }, msUntilNextSevenDayReloadUtc());
-  };
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") arm();
-    else disarm();
-  });
-  arm();
-}
-
-scheduleSevenDayReloadsTwiceDailyUtc();
-
-function scheduleOneHourGraphReloadHourlyUtc(): void {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const disarm = () => {
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-  };
-  const arm = () => {
-    disarm();
-    if (document.visibilityState !== "visible") return;
-    timer = setTimeout(() => {
-      timer = null;
-      void loadOneHourPrices();
-      arm();
-    }, msUntilNextHourBoundaryUtc());
-  };
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      // Catch up immediately after tab resumes instead of waiting for next hour boundary.
-      void loadOneHourPrices();
-      arm();
+  requestAnimationFrame(() => {
+    if (showFast) {
+      if (fastLoaded) renderFast();
+      else void loadFast();
     } else {
-      disarm();
+      if (dailyLoaded) renderDaily();
+      else void loadDaily();
     }
   });
-  arm();
 }
 
-scheduleOneHourGraphReloadHourlyUtc();
+// -------------------------------------------------------------------- wiring
 
-function scheduleOneHourForecastRangeRefreshEveryFiveMinUtc(): void {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const disarm = () => {
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-  };
-  const arm = () => {
-    disarm();
-    if (document.visibilityState !== "visible") return;
-    timer = setTimeout(() => {
-      timer = null;
-      void refreshOneHourForecastsOnly();
-      arm();
-    }, msUntilNextFiveMinBoundaryUtc());
-  };
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      // Refresh forecast band immediately on resume, then continue 5m cadence.
-      void refreshOneHourForecastsOnly();
-      arm();
-    } else {
-      disarm();
-    }
-  });
-  arm();
-}
+// Measured write lag after a boundary is ~4s; 20s leaves room for a slow fetch or fit
+// without adding meaningful staleness.
+const WRITE_LAG_MS = 20_000;
 
-scheduleOneHourForecastRangeRefreshEveryFiveMinUtc();
+// The fast series produces a forecast every 10 minutes; for the daily one, twice-daily
+// reloads are plenty for a chart of settled daily closes.
+scheduleAligned(10 * 60 * 1000, () => void loadFast(), WRITE_LAG_MS);
+scheduleAligned(12 * MS_PER_HOUR, () => void loadDaily(), WRITE_LAG_MS);
 
-function preloadNonLiveGraphs(): void {
-  if (document.visibilityState !== "visible") return;
-  if (!oneHourHasLoaded) void loadOneHourPrices();
-  if (!sevenDayHasLoaded) void loadSevenDayPrices();
-}
-
-let resizeChartTimer: ReturnType<typeof setTimeout> | undefined;
+let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 window.addEventListener("resize", () => {
-  if (resizeChartTimer) clearTimeout(resizeChartTimer);
-  resizeChartTimer = setTimeout(() => {
-    if (activeGraph === "1h") {
-      layoutChart1hCanvas();
-      drawOneHourChart(lastOneHourDisplay, lastSavedForecasts1h);
-    } else {
-      layoutChart7dCanvas();
-      drawSevenDayChart(lastSevenDayDisplay, lastSavedForecasts7d);
-    }
-  }, 120);
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => (activeGraph === "1h" ? renderFast() : renderDaily()), 120);
 });
 
 if (graphSelectEl) {
-  graphSelectEl.addEventListener("change", () => {
-    const v = graphSelectEl.value === "7d" ? "7d" : "1h";
-    setActiveGraph(v);
-  });
-  setActiveGraph(graphSelectEl.value === "7d" ? "7d" : "1h");
-} else {
-  setActiveGraph("1h");
+  graphSelectEl.addEventListener("change", () =>
+    setActiveGraph(graphSelectEl.value === "7d" ? "7d" : "1h"),
+  );
 }
+setActiveGraph(graphSelectEl?.value === "7d" ? "7d" : "1h");
 
-// Preload non-live data at site startup so tab switches are instant.
-preloadNonLiveGraphs();
+// Warm the inactive pane at startup so switching tabs is instant.
+void loadFast();
+void loadDaily();

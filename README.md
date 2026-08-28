@@ -1,41 +1,96 @@
 # Volatility Forecasting
 
-BTC/USDT volatility forecasting loop + dashboard:
-- current BTC/USDT price (via WebSocket),
-- 7-day daily close chart,
-- server-generated GARCH “range” overlays (from `main.py`) exported as JSON.
+A GARCH(1,1) model that publishes a BTC/USDT price corridor, and — once forecasts start
+resolving — its own report card.
 
-## Project Structure
+The site answers one question for someone who has never heard of GARCH: *how far is
+Bitcoin likely to move, and was the model right last time?*
 
-- `web/` - frontend app (Vite + TypeScript, Firebase Hosting)
-- `src/` - Python data/model pipeline code
-- `main.py` - long-running forecast loop (writes SQLite + exports JSON to `web/public/`)
-- `api/` - FastAPI backend (Uvicorn)
-- `docker/docker-compose.yml` - runs loop + API on a server
+## How it fits together
 
-## Requirements
-
-- Node.js 18+ (or 20+)
-- npm
-- Docker (for running the loop on a server)
-
-## Local Development
-
-Run the frontend locally:
-
-```bash
-cd web
-npm install
-npm run dev
+```
+Binance ──every 10 min──> forecast loop ──writes──> forecasts.db ──reads──> FastAPI ──> browser
+                            (main.py)                (SQLite/WAL)          (api/app.py)
+                                 │
+                                 └──exports──> web/public/*.json  (static fallback)
 ```
 
-Open `http://localhost:5173`.
+The loop is the only writer; the API is a read-only view. They are separate processes
+sharing one SQLite file, which is what buys freshness without letting a failed model fit
+take down request serving. The frontend keeps the exported JSON as a fallback, so a dead
+API degrades the page instead of blanking it.
 
-Start the API (in another terminal, from repo root):
+## The two series
+
+| Series | Bars | Steps | Horizon | New forecast | Refit |
+|---|---|---|---|---|---|
+| `10m_4h` | 5m | 48 | 4 hours | every 10 min | every 8h |
+| `1h_24h_at_00utc` | 1h | 24 | 24 hours | daily, 00:00 UTC | every run |
+
+Defined in `src/series.py`, which the loop, the API and the payload builder all import.
+
+The daily series anchors to the **midnight close whenever it runs**, not to the latest
+bar — so a restart at 09:00 reproduces the same forecast rather than one that quietly saw
+nine extra hours of price while still claiming to start at midnight.
+
+## How the model works
+
+`recalibrate()` fits GARCH once and keeps `mu, omega, alpha, beta`. `update_forecast()`
+never refits: it rolls the variance recursion forward over new bars by hand, projects
+`horizon_steps` ahead, sums the variances and square-roots. Refitting on every tick would
+make the parameters jitter and the corridor would flinch on a flat market.
+
+Sigma is a **horizon** volatility — the standard deviation of the cumulative return over
+the whole window, as a fraction. `LiveBaselineModel` returns the same quantity measured
+backwards (`sqrt(sum of squared returns)` over the trailing window), so the two are
+directly comparable and stored side by side on every forecast.
+
+A `Forecast` carries the band itself — `anchor_close`, `low`, `high` — computed where the
+data lives, so what gets drawn is what the model actually predicted, and so the forecast
+can be scored later against a record of what it claimed.
+
+## What's on the chart
+
+Two cones opening from the anchor price: **~68% (1σ)** in yellow, **~95% (2σ)** in red.
+They open rather than sitting as a rectangle because uncertainty in the cumulative return
+grows with the horizon — zero at the moment of the forecast, full sigma at the target.
+Edge prices are labelled at each tip.
+
+The coverage tile reports **calibration, not score**. A 1σ band should hold about 68% of
+the time; well above that means sigma is overstated, so both directions are flagged.
+
+## Project structure
+
+```
+main.py                     the forecast loop
+src/series.py               series registry (loop + API both import it)
+src/payload.py              the one public JSON shape, shared by loop and API
+src/Logs.py                 SQLite schema and access
+src/models/                 LiveGarchModel, LiveBaselineModel, Forecast, ForecastLive
+src/pipelines/              OHLCV -> log returns, drops the still-forming bar
+api/app.py                  FastAPI read layer
+web/                        Vite + TypeScript + ApexCharts, deployed to Firebase Hosting
+docker/                     compose: forecast-loop, api, cloudflared
+```
+
+`src/TestPipeline.py`, `src/evaluation.py`, `src/models/Testing_Model.py` and
+`src/signals/` are the offline research track and are not part of the live path.
+
+## Local development
 
 ```bash
+# 1. forecast loop
+.\.venv\Scripts\python -u main.py
+
+# 2. API
 .\.venv\Scripts\python -m uvicorn api.app:app --host 127.0.0.1 --port 8000 --reload
+
+# 3. frontend
+cd web && npm install && npm run dev
 ```
+
+Open **http://localhost:5173** — Vite binds the hostname, so `127.0.0.1:5173` will not
+answer. `web/.env.local` should contain `VITE_API_BASE=http://127.0.0.1:8000`.
 
 ## Tests
 
@@ -48,91 +103,58 @@ python -m venv .venv
 .venv/bin/python -m pytest tests/
 ```
 
-## API URLs (used by this repo)
+## API
 
-### Backend (FastAPI)
+| Endpoint | Returns |
+|---|---|
+| `GET /` | name, registered series, docs link |
+| `GET /health` | newest forecast age per series; **503** when any series is stale |
+| `GET /forecasts?series=10m_4h` | recent bands, identical in shape to the exported JSON |
+| `GET /market/daily?days=7` | daily closes (Binance klines, proxied) |
+| `GET /market/hourly?hours=12` | hourly closes |
+| `GET /docs` | OpenAPI |
 
-Default local base: `http://127.0.0.1:8000`
+`/forecasts` and the exported file return byte-identical payloads, both built by
+`src/payload.py`, so the frontend parses one shape and the file is a true drop-in.
 
-- `GET /` (root): `http://127.0.0.1:8000/`
-- `GET /health`: `http://127.0.0.1:8000/health`
-- `GET /forecasts`:
-  - Example (live 60s band): `http://127.0.0.1:8000/forecasts?symbol=BTC%2FUSDT&timeframe=5s_60s&newest_first=true&limit=30`
-  - Example (daily 24h-at-midnight): `http://127.0.0.1:8000/forecasts?symbol=BTC%2FUSDT&timeframe=1h_24h_at_00utc&newest_first=false&limit=120`
-- `GET /market/daily`:
-  - Example (7d candles): `http://127.0.0.1:8000/market/daily?symbol=BTCUSDT&days=7`
+## Storage
 
-### Backend WebSocket (consumed by frontend)
+`forecasts` (band, baseline, `fit_id`), `fits` (parameters per refit, so parameter drift
+is visible after the fact), and `forecast_errors` (dormant, pending the evaluation work).
+Retention is **30 days by age**, enforced separately from the smaller slice published to
+the chart. A pre-existing `forecasts` table in the old shape is archived as
+`forecasts_v1` on first run rather than migrated — those rows have no `anchor_close`, so
+the band they published cannot be reconstructed.
 
-- `WS /ws/price` (query params: `symbol`, `interval_ms`):
-  - Example (local): `ws://127.0.0.1:8000/ws/price?symbol=btcusdt&interval_ms=1000`
+## Deployment
 
-### Frontend-configured API base
-
-The frontend constructs REST/WS URLs from `VITE_API_BASE`:
-
-- `web/.env.local`: `VITE_API_BASE=http://127.0.0.1:8000`
-- `web/.env.production`: `VITE_API_BASE=https://rfapi.com`
-
-## Server (Docker Compose)
-
-This runs:
-- `forecast-loop` (long-lived loop that generates SQLite + JSON exports)
-- `api` (FastAPI + Uvicorn that serves forecasts/errors and WS price stream)
-
-Generated artifacts:
-- `data/forecasts.db` (SQLite)
-- `web/public/forecasts_60s.json`
-- `web/public/forecasts_24h.json`
-
-Run:
+Loop and API run in Docker on a home server, reached through a **Cloudflare Tunnel** —
+no port forwarding, no static IP, TLS terminated at Cloudflare's edge. The site itself
+stays on Firebase Hosting.
 
 ```bash
+cp docker/.env.example docker/.env      # add your tunnel token
 docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-Stop:
+Point the tunnel's public hostname at `http://api:8000`. First build takes several
+minutes while `arch` and `scipy` compile.
+
+Then publish the frontend, with `VITE_API_BASE` in `web/.env.production` set to the
+tunnel hostname:
 
 ```bash
-docker compose -f docker/docker-compose.yml down
+cd web && npm run build && firebase deploy --only hosting
 ```
 
-## Build + Firebase Hosting
+## Data sources
 
-Build frontend:
-
-```bash
-cd web
-npm run build
-```
-
-Deploy (Firebase Hosting publishes `web/dist`):
-
-```bash
-cd web
-firebase deploy --only hosting
-```
-
-`firebase deploy` also runs `npm run build` automatically via predeploy.
-
-## Data Source
-
-Frontend uses:
-- Backend WebSocket price stream: `/ws/price` (backend proxies Binance WS)
-- Binance REST for 7-day candles (daily): `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=7`
-- Static JSON published with the site (generated by the Python loop): `/cusum.json`
-
-Backend uses (upstream):
-- Binance WebSocket stream (proxied by `/ws/price`): `wss://stream.binance.com:9443/ws/<symbol>@trade`
-
-## Firebase files
-
-- **Firestore rules/indexes** live in `web/firebase/` and are referenced by `web/firebase.json`.
-- **Service account key** should NOT be committed. If you need one locally, place it at:
-  - `web/firebase/firebase-key.json`
-  - See `web/firebase/firebase-key.example.json` for the expected shape.
+Binance, for everything: OHLCV via `ccxt` in the loop, and klines via REST in the API for
+the price line. Kline requests are capped at 1000 bars regardless of what is asked for,
+which is the real fit window — about 3.5 days of 5m bars, about 42 days of hourly.
 
 ## Notes
 
-- Website runtime is static (Firebase Hosting). The loop is a separate server-side process.
-- Generated runtime artifacts (DB, JSON exports) are ignored by git.
+- Everything stored and logged is UTC. Local time exists only at render.
+- `web/firebase/firebase-key.json` must not be committed; see the `.example` beside it.
+- Generated artifacts (`data/*.db`, `web/public/forecasts*.json`) are gitignored.

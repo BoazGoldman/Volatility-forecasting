@@ -1,8 +1,8 @@
-"""Tests for the network-free part of src/pipeline.py — the 1s→10s OHLCV aggregation."""
+"""Tests for the network-free part of src/TestPipeline.py — the 1s→10s OHLCV aggregation."""
 
 import pandas as pd
 
-from src.pipeline import ohlcv_1s_to_10s
+from src.TestPipeline import ohlcv_1s_to_10s
 
 
 def make_1s_bars(start, closes):

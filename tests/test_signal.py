@@ -1,8 +1,8 @@
-"""Tests for src/signal.py — the CUSUM signal state machine and its volatility scaling."""
+"""Tests for src/signals/cusum.py — the CUSUM signal state machine and its volatility scaling."""
 
 import pandas as pd
 
-from src.signal import CusumSignal
+from src.signals.cusum import CusumSignal
 
 
 def make_signal(k_index=0, h_index=0):
