@@ -1,0 +1,28 @@
+# Copy to config.yaml and adapt the selectors to your site.
+# Tip: run `python watcher.py --once --headed` to watch the browser do each step.
+
+login:
+  url: https://example.edu/login
+  username_selector: "input[name=username]"
+  password_selector: "input[name=password]"
+  submit_selector: "button[type=submit]"
+  # Something that only exists once you're logged in -- used to confirm login worked.
+  success_selector: "a[href*=logout]"
+
+# Seconds between checks. A random jitter of up to 20% is added. Be polite: >= 60.
+interval_seconds: 120
+
+courses:
+  - name: "Intro to Statistics - Group 2"
+    url: https://example.edu/courses/12345
+    # Element that holds the availability info (e.g. "Seats left: 3" or "Full").
+    selector: "#seats-available"
+    # Pick ONE of the following ways to decide "a spot is open":
+    #
+    # 1) Extract a number with a regex (first capture group) and compare:
+    number_regex: "(\\d+)"
+    available_if_number_above: 0
+    #
+    # 2) Or match text:
+    # available_if_text_contains: "Register"
+    # unavailable_if_text_contains: "Full"
