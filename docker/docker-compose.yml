@@ -58,6 +58,14 @@ services:
       TUNNEL_TOKEN: "${TUNNEL_TOKEN:?set TUNNEL_TOKEN in docker/.env}"
     depends_on:
       - api
+    networks:
+      - default
+      - mcp_tunnel
+
+networks:
+  mcp_tunnel:
+    external: true
+    name: bmg-mcp-tunnel
 
 volumes:
   forecasts-data:

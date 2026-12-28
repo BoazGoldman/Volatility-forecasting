@@ -123,10 +123,17 @@ stays on Firebase Hosting.
 
 ```bash
 cp docker/.env.example docker/.env      # add your tunnel token
+docker network inspect bmg-mcp-tunnel >/dev/null 2>&1 || docker network create bmg-mcp-tunnel
 docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-Point the tunnel's public hostname at `http://api:8000`. First build takes several
+Only `cloudflared` joins both the project's default network and the external
+`bmg-mcp-tunnel` network. Create that network once on the Docker host before
+starting either stack. For an existing deployment, apply the change with
+`docker compose -f docker/docker-compose.yml up -d --no-deps cloudflared`.
+This recreates the tunnel container and can briefly interrupt public traffic.
+
+Point the tunnel's Bitcoin API hostname at `http://api:8000`. First build takes several
 minutes while `arch` and `scipy` compile.
 
 Then publish the frontend, with `VITE_API_BASE` in `web/.env.production` set to the
